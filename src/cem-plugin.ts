@@ -98,12 +98,14 @@ export function typeParserPlugin(op: Options = {}) {
  * @param ts Global TypeScript object
  * @param globs File globs to analyze
  * @param configName TypeScript config file name to use during analysis
+ * @param exclude Glob patterns of files to skip when parsing types, relative to the current working directory
  * @returns
  */
 export function getTsProgram(
   ts: typeof import("typescript"),
   globs: string[],
   configName = "tsconfig.json",
+  exclude: string[] = [],
 ): ts.Program {
   options ??= defaultOptions;
   log ??= new Logger(options.debug);
@@ -178,11 +180,18 @@ export function getTsProgram(
     analyzeFiles.add(path.resolve(configDir, fileName));
   }
 
+  const excludeGlobs = exclude.map((pattern) => path.resolve(pattern));
+
   for (const sourceFile of program.getSourceFiles()) {
     currentFilename = path.resolve(sourceFile.fileName);
     if (
       !currentFilename.includes("node_modules") &&
-      analyzeFiles.has(currentFilename)
+      analyzeFiles.has(currentFilename) &&
+      !excludeGlobs.some(
+        (glob) =>
+          path.matchesGlob(currentFilename, glob) ||
+          path.matchesGlob(currentFilename, path.join(glob, "**")),
+      )
     ) {
       visitNode(sourceFile);
     }
