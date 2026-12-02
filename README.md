@@ -44,13 +44,33 @@ export default {
   ...
   // Give the plugin access to the TypeScript type checker
   overrideModuleCreation({ts, globs}) {
-    const program = getTsProgram(ts, globs, "tsconfig.json");
+    const program = getTsProgram(ts, globs, "tsconfig.json", exclude);
     return program
       .getSourceFiles()
       .filter((sf) => globs.find((glob) => sf.fileName.includes(glob)));
   },
 
   // Add the plugin to the config
+  plugins: [typeParserPlugin()],
+};
+```
+
+To skip files when parsing types, such as stories or tests, pass the same `exclude` patterns you use for the analyzer as the fourth argument to `getTsProgram`. Patterns are resolved relative to the current working directory.
+
+```js
+// custom-elements-manifest.config.js
+
+import { getTsProgram, typeParserPlugin } from "@wc-toolkit/type-parser";
+
+const exclude = ["src/stories/**"];
+
+export default {
+  exclude,
+  ...
+  overrideModuleCreation({ts, globs}) {
+    const program = getTsProgram(ts, globs, "tsconfig.json", exclude);
+    // ...
+  },
   plugins: [typeParserPlugin()],
 };
 ```

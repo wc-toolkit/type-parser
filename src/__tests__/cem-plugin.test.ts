@@ -167,6 +167,34 @@ describe("type-parser", () => {
     );
   });
 
+  test("should skip types in files matched by the `exclude` argument", () => {
+    const fixtureDir = path.resolve("src/__fixtures__/analyzer-exclude");
+    const originalCwd = process.cwd();
+    process.chdir(fixtureDir);
+
+    try {
+      const warnSpy = vi
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      typeParserPlugin({ parseObjectTypes: "full" });
+
+      getTsProgram(ts, [], "tsconfig.json", ["stories.ts"]);
+      const excludedOutput = warnSpy.mock.calls
+        .map((args) => args.join(" "))
+        .join("\n");
+      expect(excludedOutput).not.toContain("StoryRecursive");
+
+      warnSpy.mockClear();
+      getTsProgram(ts, [], "tsconfig.json");
+      const includedOutput = warnSpy.mock.calls
+        .map((args) => args.join(" "))
+        .join("\n");
+      expect(includedOutput).toContain("StoryRecursive");
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
   test("should resolve compilerOptions inherited via tsconfig `extends`", () => {
     const extendingConfigDir = path.resolve(
       "src/__fixtures__/tsconfig-extends",
