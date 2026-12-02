@@ -464,9 +464,12 @@ function getFinalTypeUncached(type: any, context: ParseContext): string {
   if (type.isUnion()) {
     return type.types
       .map((memberType: any) =>
-        getFinalType(
+        wrapIfFunctionLike(
           memberType,
-          createNestedParseContext(context, fallbackText),
+          getFinalType(
+            memberType,
+            createNestedParseContext(context, fallbackText),
+          ),
         ),
       )
       .join(" | ");
@@ -474,12 +477,15 @@ function getFinalTypeUncached(type: any, context: ParseContext): string {
 
   if (type.isIntersection()) {
     return type.types
-      .map((memberType: any) =>
-        getFinalType(
+      .map((memberType: any) => {
+        const text = getFinalType(
           memberType,
           createNestedParseContext(context, fallbackText),
-        ),
-      )
+        );
+        return memberType.isUnion() || isFunctionLike(memberType)
+          ? `(${text})`
+          : text;
+      })
       .join(" & ");
   }
 
@@ -519,15 +525,17 @@ function getFinalTypeUncached(type: any, context: ParseContext): string {
 
   if (type.flags & typeScript.TypeFlags.StringLiteral) {
     const value = (type as ts.LiteralType).value as string;
-    return `"${value}"`;
+    return quoteStringLiteral(value);
   }
 
-  if (
-    type.flags & typeScript.TypeFlags.NumberLiteral ||
-    type.flags & typeScript.TypeFlags.BigIntLiteral
-  ) {
+  if (type.flags & typeScript.TypeFlags.NumberLiteral) {
     const value = (type as ts.LiteralType).value as number;
     return `${value}`;
+  }
+
+  if (type.flags & typeScript.TypeFlags.BigIntLiteral) {
+    const value = (type as ts.BigIntLiteralType).value;
+    return `${value.negative ? "-" : ""}${value.base10Value}n`;
   }
 
   if (type.flags & typeScript.TypeFlags.Enum) {
@@ -557,10 +565,23 @@ function getFinalTypeUncached(type: any, context: ParseContext): string {
       return `${fallbackText}[]`;
     }
 
-    return `${getFinalType(
+    const elementText = getFinalType(
       elementType,
       createNestedParseContext(context, fallbackText),
-    )}[]`;
+    );
+    return elementType.isUnion() ||
+      elementType.isIntersection() ||
+      isFunctionLike(elementType)
+      ? `(${elementText})[]`
+      : `${elementText}[]`;
+  }
+
+  if (isFunctionLike(type)) {
+    const [signature] = typeChecker.getSignaturesOfType(
+      type,
+      typeScript.SignatureKind.Call,
+    );
+    return getSignatureText(signature, context, fallbackText);
   }
 
   if (type.isClassOrInterface() || type.flags & typeScript.TypeFlags.Object) {
@@ -580,8 +601,8 @@ function getFinalTypeUncached(type: any, context: ParseContext): string {
     }
 
     const props = properties.map(
-      (prop: { valueDeclaration: any; name: string }) =>
-        getPropertyTypeText(prop, type, context, fallbackText),
+      (prop: { valueDeclaration: any; name: string; flags: number }) =>
+        getPropertyTypeText(prop, context),
     );
 
     context.visited.delete(trackableType);
@@ -592,25 +613,22 @@ function getFinalTypeUncached(type: any, context: ParseContext): string {
 }
 
 function getPropertyTypeText(
-  prop: { valueDeclaration: any; name: string; getDeclarations?: () => any[] },
-  parentType: ts.Type,
+  prop: {
+    valueDeclaration: any;
+    name: string;
+    flags: number;
+    getDeclarations?: () => any[];
+  },
   context: ParseContext,
-  fallbackText: string,
 ) {
   const declaration = prop.valueDeclaration || prop.getDeclarations?.()?.[0];
-  if (!declaration) {
-    logParseFailure(
-      parentType,
-      `property "${prop.name}" does not have a declaration that can be inspected`,
-      context,
-    );
-    return `${prop.name}: ${fallbackText}`;
-  }
-
-  const propType = typeChecker.getTypeOfSymbolAtLocation(prop, declaration);
+  const propType = declaration
+    ? typeChecker.getTypeOfSymbolAtLocation(prop, declaration)
+    : typeChecker.getTypeOfSymbol(prop);
   const propFallbackText = getSafeTypeName(propType, prop.name);
   let typeStr: string;
-  let isOptional = false;
+  let isOptional =
+    !declaration && (prop.flags & typeScript.SymbolFlags.Optional) !== 0;
 
   if (propType.flags & typeScript.TypeFlags.Boolean) {
     typeStr = "boolean";
@@ -637,11 +655,14 @@ function getPropertyTypeText(
     } else {
       typeStr = nonUndefinedTypes
         .map((memberType: any) =>
-          getFinalType(
+          wrapIfFunctionLike(
             memberType,
-            createNestedParseContext(
-              context,
-              getSafeTypeName(memberType, prop.name),
+            getFinalType(
+              memberType,
+              createNestedParseContext(
+                context,
+                getSafeTypeName(memberType, prop.name),
+              ),
             ),
           ),
         )
@@ -674,6 +695,61 @@ function getPropertyTypeText(
   }
 
   return `${prop.name}${isOptional ? "?" : ""}: ${typeStr}`;
+}
+
+function isFunctionLike(type: ts.Type): boolean {
+  return (
+    typeChecker.getSignaturesOfType(type, typeScript.SignatureKind.Call)
+      .length > 0 && typeChecker.getPropertiesOfType(type).length === 0
+  );
+}
+
+function wrapIfFunctionLike(type: ts.Type, text: string): string {
+  return isFunctionLike(type) ? `(${text})` : text;
+}
+
+function quoteStringLiteral(value: string): string {
+  const escaped = value
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  return `'${escaped}'`;
+}
+
+function getSignatureText(
+  signature: ts.Signature | undefined,
+  context: ParseContext,
+  fallbackText: string,
+): string {
+  if (!signature) {
+    return fallbackText;
+  }
+
+  const params = signature.getParameters().map((param) => {
+    const declaration = param.valueDeclaration as
+      | ts.ParameterDeclaration
+      | undefined;
+    const paramType = declaration
+      ? typeChecker.getTypeOfSymbolAtLocation(param, declaration)
+      : typeChecker.getTypeOfSymbol(param);
+    const rest = declaration?.dotDotDotToken ? "..." : "";
+    const optional =
+      declaration && typeChecker.isOptionalParameter(declaration) ? "?" : "";
+    const paramText = getFinalType(
+      paramType,
+      createNestedParseContext(context, fallbackText),
+    );
+    return `${rest}${param.name}${optional}: ${paramText}`;
+  });
+
+  const returnText = getFinalType(
+    typeChecker.getReturnTypeOfSignature(signature),
+    createNestedParseContext(context, fallbackText),
+  );
+  return `(${params.join(", ")}) => ${returnText}`;
 }
 
 function shouldBailOnType(type: ts.Type, context: ParseContext): boolean {
@@ -875,7 +951,7 @@ function updateParsedTypes(component: Component, classNode: any) {
           const typeValue = getTypeValue(param, paramNode);
           if (typeValue !== param.type.text) {
             member.parameters[i][propName] = {
-              text: typeValue.replace(/"/g, "'"),
+              text: typeValue,
             };
           }
         }
@@ -884,7 +960,7 @@ function updateParsedTypes(component: Component, classNode: any) {
       const typeValue = getTypeValue(member, memberNode);
       if (typeValue !== member.type.text) {
         member[propName] = {
-          text: typeValue.replace(/"/g, "'"),
+          text: typeValue,
         };
       }
     }
